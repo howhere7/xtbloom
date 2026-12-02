@@ -723,6 +723,7 @@ struct SystemOutput {
   std::int32_t iterations = 0;
   std::uint8_t converged = 0u;
   double energy = std::numeric_limits<double>::quiet_NaN();
+  double first_residual_rms = std::numeric_limits<double>::quiet_NaN();
   std::vector<double> forces;
   std::vector<double> atomic_charges;
   std::vector<double> point_forces;
@@ -737,6 +738,7 @@ struct SystemOutput {
     iterations = 0;
     converged = 0u;
     energy = std::numeric_limits<double>::quiet_NaN();
+    first_residual_rms = std::numeric_limits<double>::quiet_NaN();
     /* clear retains the topology-sized capacity for steady-state calls. */
     forces.clear();
     atomic_charges.clear();
@@ -957,7 +959,8 @@ struct SystemExecution {
                          const double* input_point_positions, const double* input_point_charges,
                          const double* input_point_hardnesses, const double* input_shifts,
                          const double* input_response, std::uint32_t compute_flags, bool warm_start,
-                         SystemOutput& output, std::string& error);
+                         SystemOutput& output, std::string& error,
+                         const double* initial_state, bool observe_first_residual);
 
   /* Steady-state host reservation: every persistent buffer this system owns.
    * Capacities are reported because repeated inference reuses them; the value
@@ -984,9 +987,10 @@ struct SystemExecution {
 
  private:
   xtbloom_status_t refresh_geometry(const CpuLinearAlgebraBackend& backend, bool warm_start,
-                                    bool need_force_derivatives, std::string& error);
+                                    bool need_force_derivatives, std::string& error,
+                                    const double* initial_state);
   xtbloom_status_t run_scc(const CpuLinearAlgebraBackend& backend, bool warm_start,
-                           std::string& error);
+                           std::string& error, double* first_residual_rms);
   xtbloom_status_t restore_warm_checkpoint(std::string& error);
   xtbloom_status_t refresh_stationary_potentials(std::string& error);
 };
@@ -1449,7 +1453,7 @@ std::size_t SystemExecution::resident_bytes() const noexcept {
 
 xtbloom_status_t SystemExecution::refresh_geometry(const CpuLinearAlgebraBackend& backend,
                                                    bool warm_start, bool need_force_derivatives,
-                                                   std::string& error) {
+                                                   std::string& error, const double* initial_state) {
   ++geometry_generation;
   if (geometry_generation == 0u) {
     geometry_generation = 1u;
@@ -1599,6 +1603,15 @@ xtbloom_status_t SystemExecution::refresh_geometry(const CpuLinearAlgebraBackend
   } else {
     status = initialize_sad_multipole_state(wavefunction_layout, wavefunction, error);
     if (status != XTBLOOM_STATUS_SUCCESS) return status;
+    if (initial_state != nullptr) {
+      // These three fields seed both the first Hamiltonian and the empty mixer.
+      const auto shells = wavefunction_layout.qsh.element_count;
+      const auto dipoles = wavefunction_layout.dipole.element_count;
+      std::copy_n(initial_state, shells, wavefunction.qsh);
+      std::copy_n(initial_state + shells, dipoles, wavefunction.dipole);
+      std::copy_n(initial_state + shells + dipoles, wavefunction_layout.quadrupole.element_count,
+                  wavefunction.quadrupole);
+    }
   }
   status = initialize_scc_driver_state_cpu(driver, wavefunction, mixer_state, driver_state, error);
   if (status != XTBLOOM_STATUS_SUCCESS) return status;
@@ -1766,7 +1779,7 @@ bool retryable_adaptive_iteration_failure(xtbloom_status_t status) noexcept {
 }
 
 xtbloom_status_t SystemExecution::run_scc(const CpuLinearAlgebraBackend& backend, bool warm_start,
-                                          std::string& error) {
+                                          std::string& error, double* first_residual_rms) {
 #if defined(XTBLOOM_CPU_WORKER_TEARDOWN_TESTING)
   Gfn2CpuWorkerTssHook test_tss_hook = nullptr;
   if (g_test_background_worker && backend.production()) {
@@ -1817,6 +1830,10 @@ xtbloom_status_t SystemExecution::run_scc(const CpuLinearAlgebraBackend& backend
       test_tss_hook(true);
     }
 #endif
+    if (first_residual_rms != nullptr && driver_state.iterations[0] == 1u &&
+        (status == XTBLOOM_STATUS_SUCCESS || status == XTBLOOM_STATUS_SCC_NOT_CONVERGED)) {
+      *first_residual_rms = mixer_state.residual_rms[0];
+    }
     if (status != XTBLOOM_STATUS_SUCCESS) {
       if (use_float32 && retryable_adaptive_iteration_failure(status)) {
         /* Later FP32-derived stages can fail even when the eigensolver itself
@@ -2026,7 +2043,8 @@ xtbloom_status_t SystemExecution::infer(
     const CpuLinearAlgebraBackend& backend, const double* input_positions,
     const double* input_point_positions, const double* input_point_charges,
     const double* input_point_hardnesses, const double* input_shifts, const double* input_response,
-    std::uint32_t compute_flags, bool warm_start, SystemOutput& output, std::string& error) {
+    std::uint32_t compute_flags, bool warm_start, SystemOutput& output, std::string& error,
+    const double* initial_state, bool observe_first_residual) {
   std::copy_n(input_positions, positions.size(), positions.data());
   if (!point_positions.empty()) {
     std::copy_n(input_point_positions, point_positions.size(), point_positions.data());
@@ -2047,9 +2065,11 @@ xtbloom_status_t SystemExecution::infer(
   }
 
   const bool need_force_derivatives = (compute_flags & XTBLOOM_COMPUTE_FORCES) != 0u;
-  xtbloom_status_t status = refresh_geometry(backend, warm_start, need_force_derivatives, error);
+  xtbloom_status_t status =
+      refresh_geometry(backend, warm_start, need_force_derivatives, error, initial_state);
   if (status != XTBLOOM_STATUS_SUCCESS) return status;
-  status = run_scc(backend, warm_start, error);
+  status = run_scc(backend, warm_start, error,
+                   observe_first_residual ? &output.first_residual_rms : nullptr);
   output.iterations = static_cast<std::int32_t>(std::min<std::uint64_t>(
       driver_state.iterations[0],
       static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())));
@@ -2456,6 +2476,8 @@ struct Gfn2CpuExecutionCache::Impl {
   struct InferenceJob {
     Impl& owner;
     const xtbloom_compute_options_t& options;
+    const double* initial_state;
+    bool observe_first_residual;
   };
 
   static void infer_system(void* opaque_job, std::size_t index) noexcept {
@@ -2485,7 +2507,8 @@ struct Gfn2CpuExecutionCache::Impl {
           points == 0 ? nullptr : request.point_positions.data() + 3 * point_begin,
           points == 0 ? nullptr : request.point_charges.data() + point_begin,
           points == 0 ? nullptr : request.point_hardnesses.data() + point_begin, shifts, response,
-          job.options.flags, warm_start, output, system_error);
+          job.options.flags, warm_start, output, system_error, job.initial_state,
+          job.observe_first_residual);
 #if defined(XTBLOOM_CPU_WORKER_TEARDOWN_TESTING)
       /* Every valid SystemExecution::infer reaches the production generalized
        * eigensolver before returning success or a data-level SCC terminal. */
@@ -2859,10 +2882,66 @@ void Gfn2CpuExecutionCache::set_external_energy_callback(ExternalEnergyCallback 
   }
 }
 
+static xtbloom_status_t stage_scc_initial_state(const SystemKey& key,
+                                                const xtbloom_gfn2_scc_io_t& io,
+                                                std::vector<double>& initial_state,
+                                                std::string& error) {
+  if (key.molecular_charge != 0.0 || key.unpaired_electrons != 0 || key.spin_channels != 1 ||
+      key.native_periodic || key.periodic_enabled || key.point_count != 0 || key.field_attached) {
+    error = "GFN2 SCC I/O requires a neutral restricted molecule without external interactions";
+    return XTBLOOM_STATUS_NOT_SUPPORTED;
+  }
+  if (io.initial_state.data == nullptr) return XTBLOOM_STATUS_SUCCESS;
+  if (std::memcmp(io.ordered_atomic_numbers.data, key.atomic_numbers.data(),
+                  io.ordered_atomic_numbers.size_bytes) != 0) {
+    error = "GFN2 SCC initial state atom order does not match the batch";
+    return XTBLOOM_STATUS_INVALID_ARGUMENT;
+  }
+  copy_from_c_buffer(io.initial_state, io.initial_state.size_bytes / sizeof(double), initial_state);
+  if (!std::all_of(initial_state.begin(), initial_state.end(),
+                   [](double value) { return std::isfinite(value); })) {
+    error = "GFN2 SCC initial state must contain only finite values";
+    return XTBLOOM_STATUS_INVALID_ARGUMENT;
+  }
+  const std::size_t shells = initial_state.size() - 9u * key.atomic_numbers.size();
+  long double charge = 0.0L;
+  for (std::size_t shell = 0; shell < shells; ++shell) {
+    charge += static_cast<long double>(initial_state[shell]);
+  }
+  if (!std::isfinite(charge) || std::abs(charge) > 1.0e-8L) {
+    error = "GFN2 SCC initial state shell charges must sum to zero within 1e-8 e";
+    return XTBLOOM_STATUS_INVALID_ARGUMENT;
+  }
+  return XTBLOOM_STATUS_SUCCESS;
+}
+
+static void publish_scc_state(const SystemExecution& system, const SystemOutput& output,
+                              const xtbloom_gfn2_scc_io_t& io) noexcept {
+  if (io.first_residual_rms.data != nullptr) {
+    std::memcpy(io.first_residual_rms.data, &output.first_residual_rms, sizeof(double));
+  }
+  if (io.converged_state.data == nullptr) return;
+  auto* destination = static_cast<unsigned char*>(io.converged_state.data);
+  if (output.converged == 0u) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (std::size_t offset = 0; offset < io.converged_state.size_bytes; offset += sizeof(double)) {
+      std::memcpy(destination + offset, &nan, sizeof(nan));
+    }
+    return;
+  }
+  const auto& layout = system.wavefunction_layout;
+  std::memcpy(destination, system.wavefunction.qsh, layout.qsh.size_bytes);
+  destination += layout.qsh.size_bytes;
+  std::memcpy(destination, system.wavefunction.dipole, layout.dipole.size_bytes);
+  destination += layout.dipole.size_bytes;
+  std::memcpy(destination, system.wavefunction.quadrupole, layout.quadrupole.size_bytes);
+}
+
 xtbloom_status_t execute_restricted_gfn2_cpu(Gfn2CpuExecutionCache& cache,
                                              const xtbloom_batch_t& batch,
                                              const xtbloom_compute_options_t& options,
-                                             xtbloom_batch_result_t& result, std::string& error) {
+                                             xtbloom_batch_result_t& result, std::string& error,
+                                             const xtbloom_gfn2_scc_io_t* scc_io) {
   try {
     std::lock_guard<std::mutex> lock(cache.impl_->mutex);
     Gfn2CpuExecutionCache::Impl& implementation = *cache.impl_;
@@ -2872,6 +2951,12 @@ xtbloom_status_t execute_restricted_gfn2_cpu(Gfn2CpuExecutionCache& cache,
       return status;
     }
     make_system_keys(implementation.request, options, implementation.requested_keys);
+    std::vector<double> initial_state;
+    if (scc_io != nullptr) {
+      status = stage_scc_initial_state(implementation.requested_keys.front(), *scc_io,
+                                       initial_state, error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+    }
 
     const bool warm_requested = options.struct_size >= XTBLOOM_COMPUTE_OPTIONS_V2_SIZE &&
                                 options.scc_start_mode == XTBLOOM_SCC_START_WARM;
@@ -2910,7 +2995,9 @@ xtbloom_status_t execute_restricted_gfn2_cpu(Gfn2CpuExecutionCache& cache,
      * semantics. From this point onward, a failed or non-converged call must
      * not expose the older checkpoint as though the attempt never occurred. */
     implementation.systems_ready_for_warm = false;
-    Gfn2CpuExecutionCache::Impl::InferenceJob job{implementation, options};
+    Gfn2CpuExecutionCache::Impl::InferenceJob job{
+        implementation, options, initial_state.empty() ? nullptr : initial_state.data(),
+        scc_io != nullptr && scc_io->first_residual_rms.data != nullptr};
     implementation.workers.parallel_for(static_cast<std::size_t>(implementation.request.batch_size),
                                         &job, &Gfn2CpuExecutionCache::Impl::infer_system);
 
@@ -2994,6 +3081,9 @@ xtbloom_status_t execute_restricted_gfn2_cpu(Gfn2CpuExecutionCache& cache,
     publish_to_c_buffer(implementation.iterations, result.scc_iterations);
     publish_to_c_buffer(implementation.converged, result.scc_converged);
     publish_to_c_buffer(implementation.system_statuses, result.per_system_status);
+    if (scc_io != nullptr) {
+      publish_scc_state(*implementation.systems.front(), implementation.outputs.front(), *scc_io);
+    }
     result.flags =
         static_cast<std::uint32_t>((request.shifts_enabled || request.response_enabled)
                                        ? XTBLOOM_RESULT_FORCES_EXCLUDE_EXTERNAL_OPERATOR_DERIVATIVES

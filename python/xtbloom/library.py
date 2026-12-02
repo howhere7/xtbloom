@@ -252,6 +252,21 @@ class BatchResult(ctypes.Structure):
     ]
 
 
+class Gfn2SccIO(ctypes.Structure):
+    """ctypes mirror of the optional CPU reduced-state C API."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("api_version", ctypes.c_uint32),
+        ("state_version", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("ordered_atomic_numbers", ConstBuffer),
+        ("initial_state", ConstBuffer),
+        ("converged_state", Buffer),
+        ("first_residual_rms", Buffer),
+    ]
+
+
 class WorkspaceQuery(ctypes.Structure):
     """ctypes mirror of ``xtbloom_workspace_query_t`` ABI version 1.
 
@@ -512,6 +527,19 @@ def _configure_library(library: ctypes.CDLL) -> None:
         ctypes.POINTER(BatchResult),
     ]
     library.xtbloom_compute.restype = ctypes.c_int32
+    init_scc_io = getattr(library, "xtbloom_gfn2_scc_io_init", None)
+    compute_scc_io = getattr(library, "xtbloom_compute_gfn2_scc_io", None)
+    if init_scc_io is not None and compute_scc_io is not None:
+        init_scc_io.argtypes = [ctypes.POINTER(Gfn2SccIO), ctypes.c_size_t]
+        init_scc_io.restype = ctypes.c_int32
+        compute_scc_io.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(Batch),
+            ctypes.POINTER(ComputeOptions),
+            ctypes.POINTER(BatchResult),
+            ctypes.POINTER(Gfn2SccIO),
+        ]
+        compute_scc_io.restype = ctypes.c_int32
     _configure_request_api(library)
 
 

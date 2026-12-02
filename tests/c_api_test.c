@@ -160,6 +160,8 @@ _Static_assert(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES == (1 << 5),
                "strain compute flag must remain at bit 5");
 _Static_assert(XTBLOOM_RESULT_STRAIN_DERIVATIVES == (1 << 5),
                "strain publication result flag must remain at bit 5");
+_Static_assert(XTBLOOM_GFN2_SCC_IO_V1_SIZE == sizeof(xtbloom_gfn2_scc_io_t),
+               "GFN2 SCC I/O public layout must end at ABI v1");
 _Static_assert(sizeof(xtbloom_request_state_t) == sizeof(int32_t),
                "request state tag must remain 32-bit");
 _Static_assert(XTBLOOM_REQUEST_INFO_V1_SIZE == 24,
@@ -596,6 +598,17 @@ int main(void) {
   }
   if (!check_batch_result_suffix_init()) {
     fprintf(stderr, "batch/result suffix initialization is incorrect\n");
+    return 5;
+  }
+  xtbloom_gfn2_scc_io_t scc_io;
+  if (xtbloom_gfn2_scc_io_init(&scc_io, sizeof(scc_io)) != XTBLOOM_STATUS_SUCCESS ||
+      scc_io.struct_size != XTBLOOM_GFN2_SCC_IO_V1_SIZE ||
+      scc_io.api_version != XTBLOOM_API_VERSION || scc_io.state_version != XTBLOOM_GFN2_SCC_STATE_V1 ||
+      scc_io.reserved != 0 || scc_io.initial_state.data != NULL ||
+      scc_io.ordered_atomic_numbers.data != NULL || scc_io.converged_state.data != NULL ||
+      scc_io.first_residual_rms.data != NULL ||
+      xtbloom_gfn2_scc_io_init(&scc_io, sizeof(scc_io) - 1) != XTBLOOM_STATUS_INVALID_ARGUMENT) {
+    fprintf(stderr, "GFN2 SCC I/O descriptor initialization is incorrect\n");
     return 5;
   }
   if (!check_request_info_init()) {

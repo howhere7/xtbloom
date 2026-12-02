@@ -103,7 +103,8 @@ struct DescriptorValidationResult {
  */
 [[nodiscard]] DescriptorValidationResult validate_compute_descriptors_for_dispatch(
     xtbloom_backend_t backend, const xtbloom_batch_t* batch,
-    const xtbloom_compute_options_t* options, const xtbloom_batch_result_t* result);
+    const xtbloom_compute_options_t* options, const xtbloom_batch_result_t* result,
+    const xtbloom_gfn2_scc_io_t* scc_io = nullptr);
 
 /*
  * Validate the ABI-v4 native-cell contents after the caller's HOST pointers

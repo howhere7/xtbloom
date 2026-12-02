@@ -1636,6 +1636,126 @@ int test_electric_field_translation_invariance() {
   return 0;
 }
 
+int test_public_gfn2_scc_state_io() {
+  const PrecisionEnvironmentGuard precision;
+  CHECK(set_precision_environment("fp64"));
+  ContextHandle original = make_cpu_context(1);
+  ContextHandle replay_context = make_cpu_context(1);
+  ContextHandle perturbed_context = make_cpu_context(1);
+  CHECK(original != nullptr && replay_context != nullptr && perturbed_context != nullptr);
+
+  PublicBatch water;
+  water.atom_offsets = {0, 3};
+  water.atomic_numbers = {8, 1, 1};
+  water.positions = {0.0, 0.0, 0.0, 1.81, 0.0, 0.0, -0.45, 1.75, 0.0};
+  water.molecular_charges = {0.0};
+  water.unpaired_electrons = {0};
+  water.spin_channels = {1};
+  water.bind(XTBLOOM_COMPUTE_ENERGY | XTBLOOM_COMPUTE_FORCES | XTBLOOM_COMPUTE_ATOMIC_CHARGES);
+  water.options.electronic_temperature = 0.0;
+  water.options.max_scc_iterations = 500;
+  water.options.charge_tolerance = 1.0e-10;
+  water.options.energy_tolerance = 1.0e-12;
+
+  constexpr std::size_t elements = 4u + 3u * 9u;
+  std::vector<double> state(elements, -99.0);
+  std::vector<double> returned(elements, -98.0);
+  std::vector<double> first_residual(1, -97.0);
+  xtbloom_gfn2_scc_io_t io{};
+  CHECK(xtbloom_gfn2_scc_io_init(&io, sizeof(io)) == XTBLOOM_STATUS_SUCCESS);
+  io.converged_state = output_buffer(state);
+  io.first_residual_rms = output_buffer(first_residual);
+  const auto solve = [&](const ContextHandle& context) {
+    return xtbloom_compute_gfn2_scc_io(context.get(), &water.batch, &water.options, &water.result,
+                                      &io);
+  };
+  CHECK(xtbloom_compute(original.get(), &water.batch, &water.options, &water.result) ==
+        XTBLOOM_STATUS_SUCCESS);
+  CHECK(water.converged[0] == 1u);
+  const PublicOutputImage ordinary(water);
+  CHECK(solve(original) == XTBLOOM_STATUS_SUCCESS);
+  CHECK(ordinary.matches(water));
+  CHECK(first_residual[0] > 1.0e-4);
+  const double default_first = first_residual[0];
+  CHECK(std::all_of(state.begin(), state.end(), [](double value) { return std::isfinite(value); }));
+
+  io.ordered_atomic_numbers = input_buffer(water.atomic_numbers);
+  io.initial_state = input_buffer(state);
+  io.converged_state = output_buffer(returned);
+  CHECK(solve(replay_context) == XTBLOOM_STATUS_SUCCESS);
+  CHECK(water.statuses[0] == XTBLOOM_STATUS_SUCCESS && water.converged[0] == 1u);
+  CHECK(first_residual[0] >= 0.0 && first_residual[0] < 1.0e-8);
+  const double replay_first = first_residual[0];
+
+  const auto max_delta = [](const std::vector<double>& lhs, const std::vector<double>& rhs) {
+    double error = 0.0;
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+      if (!std::isfinite(lhs[i]) || !std::isfinite(rhs[i])) {
+        return std::numeric_limits<double>::infinity();
+      }
+      error = std::max(error, std::abs(lhs[i] - rhs[i]));
+    }
+    return error;
+  };
+  CHECK(max_delta(water.energies, ordinary.energies) <= 1.0e-9);
+  CHECK(max_delta(water.forces, ordinary.forces) <= 1.0e-9);
+  CHECK(max_delta(returned, state) <= 1.0e-8);
+  std::vector<double> perturbed = state;
+  perturbed[0] += 0.02;
+  perturbed[2] -= 0.02;
+  perturbed[4] += 0.01;
+  io.initial_state = input_buffer(perturbed);
+  CHECK(solve(perturbed_context) == XTBLOOM_STATUS_SUCCESS);
+  CHECK(water.statuses[0] == XTBLOOM_STATUS_SUCCESS && water.converged[0] == 1u);
+  CHECK(first_residual[0] > 1.0e-4 && std::abs(first_residual[0] - default_first) > 1.0e-4);
+  CHECK(max_delta(water.energies, ordinary.energies) <= 1.0e-9);
+  CHECK(max_delta(water.forces, ordinary.forces) <= 1.0e-9);
+  CHECK(max_delta(returned, state) <= 1.0e-8);
+  std::cout << "GFN2 state I/O first residuals, default/replay/perturbed: " << default_first << ' '
+            << replay_first << ' ' << first_residual[0] << "\n"
+            << "GFN2 state I/O perturbed energy/force/state max deltas: "
+            << max_delta(water.energies, ordinary.energies) << ' '
+            << max_delta(water.forces, ordinary.forces) << ' ' << max_delta(returned, state) << '\n';
+
+  const PublicOutputImage before_rejection(water);
+  const auto state_before_rejection = returned;
+  const double residual_before_rejection = first_residual[0];
+  const auto reject = [&](xtbloom_status_t expected) {
+    return solve(original) == expected && before_rejection.matches(water) &&
+           same_bytes(returned, state_before_rejection) &&
+           first_residual[0] == residual_before_rejection;
+  };
+  std::vector<std::int32_t> different_order{1, 8, 1};
+  io.ordered_atomic_numbers = input_buffer(different_order);
+  CHECK(reject(XTBLOOM_STATUS_INVALID_ARGUMENT));
+  io.ordered_atomic_numbers = input_buffer(water.atomic_numbers);
+  io.initial_state.size_bytes -= sizeof(double);
+  CHECK(reject(XTBLOOM_STATUS_INVALID_ARGUMENT));
+  io.initial_state = input_buffer(perturbed);
+  perturbed[0] = std::numeric_limits<double>::infinity();
+  CHECK(reject(XTBLOOM_STATUS_INVALID_ARGUMENT));
+  perturbed[0] = state[0] + 0.5;
+  CHECK(reject(XTBLOOM_STATUS_INVALID_ARGUMENT));
+  io.converged_state = output_buffer(perturbed);
+  CHECK(reject(XTBLOOM_STATUS_INVALID_ARGUMENT));
+  io.converged_state = output_buffer(returned);
+  water.options.scc_start_mode = XTBLOOM_SCC_START_WARM;
+  CHECK(reject(XTBLOOM_STATUS_NOT_SUPPORTED));
+  CHECK(xtbloom_compute(original.get(), &water.batch, &water.options, &water.result) ==
+        XTBLOOM_STATUS_SUCCESS);
+  CHECK(water.converged[0] == 1u);
+
+  water.options.scc_start_mode = XTBLOOM_SCC_START_FRESH;
+  water.options.max_scc_iterations = 1;
+  io.initial_state = {};
+  io.ordered_atomic_numbers = {};
+  CHECK(solve(original) == XTBLOOM_STATUS_SUCCESS);
+  CHECK(water.converged[0] == 0u && water.statuses[0] == XTBLOOM_STATUS_SCC_NOT_CONVERGED);
+  CHECK(std::all_of(returned.begin(), returned.end(), [](double value) { return std::isnan(value); }));
+  CHECK(first_residual[0] == default_first);
+  return 0;
+}
+
 int test_public_warm_start_transactions() {
   ContextHandle context = make_cpu_context();
   CHECK(context != nullptr);
@@ -3238,6 +3358,9 @@ int test_adaptive_precision_matches_fp64_and_keeps_warm_fp64() {
 }  // namespace
 
 int main() {
+  if (const int line = test_public_gfn2_scc_state_io(); line != 0) {
+    return line;
+  }
   if (const int line = test_native_periodic_cpu_energy_and_force(); line != 0) {
     return line;
   }

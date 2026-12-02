@@ -11,6 +11,7 @@
 #include <string>
 #include <utility>
 
+#include "data/parameters/gfn2.hpp"
 #include "model/gfn2/lattice.hpp"
 #include "runtime/model_registry.hpp"
 
@@ -771,9 +772,10 @@ DescriptorValidationResult validate_compute_descriptor_prefix(
 
 DescriptorValidationResult validate_compute_descriptor_aliases(
     const xtbloom_batch_t& batch, const xtbloom_compute_options_t& options,
-    const xtbloom_batch_result_t* result, const DescriptorExtentState& extents) {
+    const xtbloom_batch_result_t* result, const DescriptorExtentState& extents,
+    const xtbloom_gfn2_scc_io_t* scc_io = nullptr) {
   /* One fixed entry per known buffer keeps successful validation allocation-free. */
-  std::array<ActiveRange, 30> ranges{};
+  std::array<ActiveRange, 36> ranges{};
   std::size_t range_count = 0;
   const RequiredInput alias_inputs[] = {
       {"atom_offsets", view(batch.atom_offsets), extents.atom_offset_bytes},
@@ -906,9 +908,81 @@ DescriptorValidationResult validate_compute_descriptor_aliases(
     }
   }
 
+  if (scc_io != nullptr) {
+    const BufferView inputs[] = {
+        view(scc_io->ordered_atomic_numbers), view(scc_io->initial_state),
+        {scc_io, XTBLOOM_GFN2_SCC_IO_V1_SIZE, XTBLOOM_MEMORY_HOST, 0u},
+        {&batch, batch.struct_size, XTBLOOM_MEMORY_HOST, 0u},
+        {&options, options.struct_size, XTBLOOM_MEMORY_HOST, 0u},
+        {result, result->struct_size, XTBLOOM_MEMORY_HOST, 0u},
+    };
+    for (const BufferView& input : inputs) {
+      auto checked = add_active_range(ranges, range_count, "SCC I/O input or descriptor", input,
+                                      input.size_bytes, false);
+      if (!checked.ok()) return checked;
+    }
+    const BufferView outputs[] = {view(scc_io->converged_state), view(scc_io->first_residual_rms)};
+    for (const BufferView& output : outputs) {
+      auto checked = add_active_range(ranges, range_count, "SCC I/O output", output,
+                                      output.size_bytes, true);
+      if (!checked.ok()) return checked;
+    }
+  }
   DescriptorValidationResult alias_result = validate_aliases(ranges, range_count);
   if (!alias_result.ok()) {
     return alias_result;
+  }
+  return {};
+}
+
+DescriptorValidationResult validate_gfn2_scc_io(const xtbloom_batch_t& batch,
+                                                 const xtbloom_compute_options_t& options,
+                                                 const xtbloom_gfn2_scc_io_t& io) {
+  if (!has_v1_header(&io, XTBLOOM_GFN2_SCC_IO_V1_SIZE) || io.reserved != 0u ||
+      io.state_version != XTBLOOM_GFN2_SCC_STATE_V1) {
+    return invalid("invalid GFN2 SCC I/O header or state version");
+  }
+  if (batch.batch_size != 1 || options.model != XTBLOOM_MODEL_GFN2_XTB ||
+      options.electronic_temperature != 0.0 ||
+      (options.struct_size >= XTBLOOM_COMPUTE_OPTIONS_V2_SIZE &&
+       options.scc_start_mode != XTBLOOM_SCC_START_FRESH)) {
+    return unsupported("GFN2 SCC I/O requires one zero-temperature GFN2 molecule with FRESH options");
+  }
+
+  std::size_t state_elements = 0;
+  const auto* numbers = static_cast<const unsigned char*>(batch.atomic_numbers.data);
+  for (std::int64_t atom = 0; atom < batch.total_atoms; ++atom) {
+    std::int32_t number;
+    std::memcpy(&number, numbers + static_cast<std::size_t>(atom) * sizeof(number), sizeof(number));
+    if (number != 1 && number != 6 && number != 7 && number != 8) {
+      return unsupported("GFN2 SCC I/O supports H/C/N/O only");
+    }
+    const auto* element = parameters::gfn2::find_element(static_cast<std::uint32_t>(number));
+    if (!checked_add(state_elements, element->shell_count + 9u, state_elements)) {
+      return invalid("GFN2 SCC state element count overflows size_t");
+    }
+  }
+  std::size_t state_bytes = 0;
+  if (!checked_multiply(state_elements, sizeof(double), state_bytes)) {
+    return invalid("GFN2 SCC state size overflows size_t");
+  }
+  const bool importing = io.initial_state.data != nullptr;
+  const RequiredInput buffers[] = {
+      {"ordered_atomic_numbers", view(io.ordered_atomic_numbers),
+       importing ? static_cast<std::size_t>(batch.total_atoms) * sizeof(std::int32_t) : 0u},
+      {"initial_state", view(io.initial_state), importing ? state_bytes : 0u},
+      {"converged_state", view(io.converged_state), io.converged_state.data ? state_bytes : 0u},
+      {"first_residual_rms", view(io.first_residual_rms), io.first_residual_rms.data ? sizeof(double) : 0u},
+  };
+  for (const RequiredInput& entry : buffers) {
+    const BufferView& buffer = entry.buffer;
+    if (buffer.memory_space != XTBLOOM_MEMORY_HOST || buffer.reserved != 0u ||
+        buffer.size_bytes != entry.bytes || ((buffer.data != nullptr) != (entry.bytes != 0u))) {
+      return invalid(std::string(entry.name) + " must be an exact-size HOST buffer or absent");
+    }
+  }
+  if (!importing && io.converged_state.data == nullptr && io.first_residual_rms.data == nullptr) {
+    return invalid("GFN2 SCC I/O requires an input or output");
   }
   return {};
 }
@@ -1462,7 +1536,8 @@ DescriptorValidationResult validate_host_topology_semantics(const xtbloom_batch_
 
 DescriptorValidationResult validate_compute_descriptors_for_dispatch(
     xtbloom_backend_t backend, const xtbloom_batch_t* batch,
-    const xtbloom_compute_options_t* options, const xtbloom_batch_result_t* result) {
+    const xtbloom_compute_options_t* options, const xtbloom_batch_result_t* result,
+    const xtbloom_gfn2_scc_io_t* scc_io) {
   if (result == nullptr) {
     return invalid("batch result is NULL");
   }
@@ -1486,8 +1561,12 @@ DescriptorValidationResult validate_compute_descriptors_for_dispatch(
     return lattice_semantics;
   }
   semantics.pending_offset_checks |= lattice_semantics.pending_offset_checks;
+  if (scc_io != nullptr) {
+    auto state_validation = validate_gfn2_scc_io(*batch, *options, *scc_io);
+    if (!state_validation.ok()) return state_validation;
+  }
   DescriptorValidationResult aliases =
-      validate_compute_descriptor_aliases(*batch, *options, result, extents);
+      validate_compute_descriptor_aliases(*batch, *options, result, extents, scc_io);
   if (!aliases.ok()) {
     return aliases;
   }

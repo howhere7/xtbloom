@@ -419,6 +419,13 @@ xtbloom_status_t xtbloom_batch_result_init(xtbloom_batch_result_t* result, size_
   return initialize_structure(result, struct_size, XTBLOOM_BATCH_RESULT_V1_SIZE, "batch result");
 }
 
+xtbloom_status_t xtbloom_gfn2_scc_io_init(xtbloom_gfn2_scc_io_t* scc_io, size_t struct_size) {
+  const xtbloom_status_t status =
+      initialize_structure(scc_io, struct_size, XTBLOOM_GFN2_SCC_IO_V1_SIZE, "GFN2 SCC I/O");
+  if (status == XTBLOOM_STATUS_SUCCESS) scc_io->state_version = XTBLOOM_GFN2_SCC_STATE_V1;
+  return status;
+}
+
 xtbloom_status_t xtbloom_workspace_query_init(xtbloom_workspace_query_t* query,
                                               size_t struct_size) {
   return initialize_structure(query, struct_size, XTBLOOM_WORKSPACE_QUERY_V1_SIZE,
@@ -842,11 +849,17 @@ xtbloom_status_t xtbloom_compute_enqueue(xtbloom_context_t* context, const xtblo
 #endif
 }
 
-xtbloom_status_t xtbloom_compute(xtbloom_context_t* context, const xtbloom_batch_t* batch,
-                                 const xtbloom_compute_options_t* options,
-                                 xtbloom_batch_result_t* result) {
+static xtbloom_status_t compute(xtbloom_context_t* context, const xtbloom_batch_t* batch,
+                               const xtbloom_compute_options_t* options,
+                               xtbloom_batch_result_t* result,
+                               const xtbloom_gfn2_scc_io_t* scc_io) {
   if (context == nullptr || context->implementation == nullptr) {
     return fail(XTBLOOM_STATUS_INVALID_ARGUMENT, "context is NULL");
+  }
+  if (scc_io != nullptr &&
+      (context->implementation->backend != XTBLOOM_BACKEND_CPU ||
+       context->implementation->cpu_precision != xtbloom::detail::CpuPrecisionPolicy::kFloat64)) {
+    return fail(XTBLOOM_STATUS_NOT_SUPPORTED, "GFN2 SCC I/O requires a CPU FP64 context");
   }
 #if defined(XTBLOOM_PUBLIC_SCC_SNAPSHOT_TESTING)
   context->public_scc_snapshot_ready = false;
@@ -879,11 +892,14 @@ xtbloom_status_t xtbloom_compute(xtbloom_context_t* context, const xtbloom_batch
       cpu_transaction =
           std::unique_lock<std::mutex>(context->implementation->cpu_transaction_mutex);
     }
+    if (scc_io != nullptr && context->implementation->external_energy_callback != nullptr) {
+      return fail(XTBLOOM_STATUS_NOT_SUPPORTED, "GFN2 SCC I/O excludes external energy callbacks");
+    }
     xtbloom::detail::DescriptorValidationResult validation =
         cuda_backend ? xtbloom::detail::validate_compute_descriptor_structure_for_dispatch(
                            context->implementation->backend, batch, options, result)
                      : xtbloom::detail::validate_compute_descriptors_for_dispatch(
-                           XTBLOOM_BACKEND_CPU, batch, options, result);
+                           XTBLOOM_BACKEND_CPU, batch, options, result, scc_io);
     if (!validation.ok()) {
       return fail(validation.status, std::move(validation.error));
     }
@@ -988,7 +1004,8 @@ xtbloom_status_t xtbloom_compute(xtbloom_context_t* context, const xtbloom_batch
                     "CPU context does not own a GFN2 execution cache");
       }
       const xtbloom_status_t status =
-          xtbloom::detail::execute_restricted_gfn2_cpu(*cache, *batch, *options, *result, error);
+          xtbloom::detail::execute_restricted_gfn2_cpu(*cache, *batch, *options, *result, error,
+                                                       scc_io);
       if (status != XTBLOOM_STATUS_SUCCESS) {
         return fail(status, std::move(error));
       }
@@ -1035,6 +1052,23 @@ xtbloom_status_t xtbloom_compute(xtbloom_context_t* context, const xtbloom_batch
   return fail(XTBLOOM_STATUS_BACKEND_UNAVAILABLE,
               "the xtbloom library was built without CUDA support");
 #endif
+}
+
+xtbloom_status_t xtbloom_compute(xtbloom_context_t* context, const xtbloom_batch_t* batch,
+                                 const xtbloom_compute_options_t* options,
+                                 xtbloom_batch_result_t* result) {
+  return compute(context, batch, options, result, nullptr);
+}
+
+xtbloom_status_t xtbloom_compute_gfn2_scc_io(xtbloom_context_t* context,
+                                            const xtbloom_batch_t* batch,
+                                            const xtbloom_compute_options_t* options,
+                                            xtbloom_batch_result_t* result,
+                                            const xtbloom_gfn2_scc_io_t* scc_io) {
+  if (scc_io == nullptr) {
+    return fail(XTBLOOM_STATUS_INVALID_ARGUMENT, "GFN2 SCC I/O descriptor is NULL");
+  }
+  return compute(context, batch, options, result, scc_io);
 }
 
 xtbloom_status_t xtbloom_plan_create(xtbloom_context_t* context, const xtbloom_batch_t* batch,
