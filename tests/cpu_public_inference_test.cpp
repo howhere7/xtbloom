@@ -1717,6 +1717,11 @@ int test_public_gfn2_scc_state_io() {
             << max_delta(water.energies, ordinary.energies) << ' '
             << max_delta(water.forces, ordinary.forces) << ' ' << max_delta(returned, state) << '\n';
 
+  io.ordered_atomic_numbers = {};
+  io.initial_state = {};
+  CHECK(solve(perturbed_context) == XTBLOOM_STATUS_SUCCESS);
+  CHECK(ordinary.matches(water) && first_residual[0] == default_first);
+
   const PublicOutputImage before_rejection(water);
   const auto state_before_rejection = returned;
   const double residual_before_rejection = first_residual[0];
@@ -1726,6 +1731,7 @@ int test_public_gfn2_scc_state_io() {
            first_residual[0] == residual_before_rejection;
   };
   std::vector<std::int32_t> different_order{1, 8, 1};
+  io.initial_state = input_buffer(perturbed);
   io.ordered_atomic_numbers = input_buffer(different_order);
   CHECK(reject(XTBLOOM_STATUS_INVALID_ARGUMENT));
   io.ordered_atomic_numbers = input_buffer(water.atomic_numbers);
@@ -1736,6 +1742,9 @@ int test_public_gfn2_scc_state_io() {
   CHECK(reject(XTBLOOM_STATUS_INVALID_ARGUMENT));
   perturbed[0] = state[0] + 0.5;
   CHECK(reject(XTBLOOM_STATUS_INVALID_ARGUMENT));
+  io.state_version = XTBLOOM_GFN2_SCC_STATE_V1 + 1u;
+  CHECK(reject(XTBLOOM_STATUS_INVALID_ARGUMENT));
+  io.state_version = XTBLOOM_GFN2_SCC_STATE_V1;
   io.converged_state = output_buffer(perturbed);
   CHECK(reject(XTBLOOM_STATUS_INVALID_ARGUMENT));
   io.converged_state = output_buffer(returned);
