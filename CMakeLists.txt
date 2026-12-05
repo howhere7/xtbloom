@@ -2407,6 +2407,7 @@ if(XTBLOOM_BUILD_TESTS)
     src/model/gfn2/lattice.cpp
   )
   target_include_directories(xtbloom_batch_validation_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )

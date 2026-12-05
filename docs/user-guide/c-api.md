@@ -393,3 +393,41 @@ includes the CPU ISA selected when the context was created and is not a
 CPU/CUDA, cross-ISA, or cross-provider/toolkit/architecture equivalence
 promise. All three mixer fields and the determinism tag are part of fixed-plan,
 cache/Graph, and strict-WARM identity.
+
+## Caller-supplied GFN2 SCC state
+
+Call `xtbloom_gfn2_scc_io_init` with a caller-owned descriptor, bind the
+desired buffers, and pass it to `xtbloom_compute_gfn2_scc_io`. The entry
+point accepts one nonperiodic neutral restricted H/C/N/O molecule, GFN2-xTB,
+zero electronic temperature, a CPU FP64 context and `FRESH` compute options.
+External interactions and the research external-energy callback are outside
+this entry point's scope.
+
+Version 1 stores `nsh + 9 * nat` binary64 values. The first `nsh` entries
+are shell charges in elementary-charge units, in atom order and native shell
+order within each atom (`s` for H, `s,p` for C/N/O). The next `3 * nat`
+entries are atom-centered dipoles in e·bohr and the final `6 * nat` entries are
+atom-centered quadrupoles in e·bohr². These entries use the charge-channel
+convention of the GFN2 Mulliken contraction. Their component orders are
+`x,y,z` and `xx,xy,yy,xz,yz,zz`. Rotate the vectors and tensors with the
+molecule. Keep the ordered atom identities and the state version with any
+saved artifact. The library verifies the element sequence. The caller binds
+the state to the intended atoms when several atoms share the same element.
+
+- To export the density-derived state of a converged default solve, bind
+  `converged_state` and leave both input buffers empty.
+- To replay or predict a start, bind the packed `initial_state` and
+  `ordered_atomic_numbers`. Use finite values and conserve the total
+  shell charge to an absolute tolerance of `1e-8 e`. The driver derives
+  atomic charges and initializes a new mixer before the first Hamiltonian.
+- To observe consumption, bind `first_residual_rms`. The scalar is the
+  RMS difference between the first density-derived reduced state and the
+  state used for that iteration, over the full packed vector. This diagnostic
+  uses the mixer's native component scales.
+
+Each buffer is an exact-size host view. The call borrows it synchronously.
+Call-level rejection leaves all outputs untouched. If a numerical step
+completes but SCC fails to converge, the normal per-system diagnostics report
+failure, the converged-state buffer receives NaNs, and the first residual
+remains available if the first step completed. Each successful call supports
+the same subsequent `WARM` behavior as a successful ordinary `FRESH` call.

@@ -57,7 +57,8 @@ class Gfn2CpuExecutionCache {
                                                       const xtbloom_batch_t& batch,
                                                       const xtbloom_compute_options_t& options,
                                                       xtbloom_batch_result_t& result,
-                                                      std::string& error);
+                                                      std::string& error,
+                                                      const xtbloom_gfn2_scc_io_t* scc_io);
   friend xtbloom_status_t prepare_restricted_gfn2_cpu(Gfn2CpuExecutionCache& cache,
                                                       const xtbloom_batch_t& batch,
                                                       const xtbloom_compute_options_t& options,
@@ -132,7 +133,8 @@ xtbloom_status_t snapshot_restricted_gfn2_periodic_state(Gfn2CpuExecutionCache& 
 xtbloom_status_t execute_restricted_gfn2_cpu(Gfn2CpuExecutionCache& cache,
                                              const xtbloom_batch_t& batch,
                                              const xtbloom_compute_options_t& options,
-                                             xtbloom_batch_result_t& result, std::string& error);
+                                             xtbloom_batch_result_t& result, std::string& error,
+                                             const xtbloom_gfn2_scc_io_t* scc_io = nullptr);
 
 /*
  * Allocation-permitted fixed-topology setup for a public plan.

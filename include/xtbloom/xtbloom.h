@@ -930,6 +930,60 @@ XTBLOOM_API xtbloom_status_t xtbloom_compute(xtbloom_context_t* context,
                                              const xtbloom_compute_options_t* options,
                                              xtbloom_batch_result_t* result);
 
+/* Version 1 is the reduced SCC state of a neutral restricted GFN2 molecule.
+ * Pack the shell charges (e), then atom-major dipoles (e*bohr; x,y,z), then
+ * atom-major quadrupoles (e*bohr^2; xx,xy,yy,xz,yz,zz). Use the native GFN2
+ * shell order within each atom: H has one s shell and C/N/O each have s,p
+ * shells. Components use the Cartesian axes of the input positions. The
+ * shell charges sum to zero within 1e-8 e.
+ *
+ * To import, supply both initial_state and its ordered_atomic_numbers as
+ * exact-size HOST buffers. A zero descriptor for both uses the default SAD
+ * guess. To export, provide an exact-size HOST converged_state buffer with
+ * the same layout. The optional first_residual_rms HOST buffer holds one
+ * double: the RMS difference between the first density-derived SCC vector
+ * and the vector used to build the first native Hamiltonian, in native mixer
+ * units. Each absent buffer has NULL data, zero size and HOST memory space.
+ */
+typedef struct xtbloom_gfn2_scc_io {
+  uint32_t struct_size;
+  uint32_t api_version;
+  uint32_t state_version;
+  uint32_t reserved;
+  xtbloom_const_buffer_t ordered_atomic_numbers;
+  xtbloom_const_buffer_t initial_state;
+  xtbloom_buffer_t converged_state;
+  xtbloom_buffer_t first_residual_rms;
+} xtbloom_gfn2_scc_io_t;
+
+#define XTBLOOM_GFN2_SCC_STATE_V1 1u
+#define XTBLOOM_GFN2_SCC_IO_V1_SIZE \
+  (offsetof(xtbloom_gfn2_scc_io_t, first_residual_rms) + sizeof(xtbloom_buffer_t))
+
+#if defined(XTBLOOM_DETAIL_ABI_ASSERT) && defined(XTBLOOM_DETAIL_EXPECTED_BUFFER_SIZE)
+XTBLOOM_DETAIL_ABI_ASSERT(offsetof(xtbloom_gfn2_scc_io_t, ordered_atomic_numbers) == 16u,
+                         "GFN2 SCC I/O buffers must start at byte 16");
+XTBLOOM_DETAIL_ABI_ASSERT(sizeof(xtbloom_gfn2_scc_io_t) ==
+                             16u + 4u * XTBLOOM_DETAIL_EXPECTED_BUFFER_SIZE,
+                         "GFN2 SCC I/O v1 must contain exactly four buffers");
+#endif
+
+XTBLOOM_API xtbloom_status_t xtbloom_gfn2_scc_io_init(xtbloom_gfn2_scc_io_t* scc_io,
+                                                     size_t struct_size);
+
+/* Synchronous CPU FP64 GFN2 only, with one nonperiodic neutral singlet made
+ * of H/C/N/O, zero electronic temperature, FRESH options and no external
+ * interactions or energy callback. The caller owns all buffers throughout
+ * the call. Normal compute outputs and SCC status retain xtbloom_compute
+ * semantics. A failed system exports NaNs for the converged state. The first
+ * residual is retained if the first SCC step completed and is NaN otherwise.
+ * Call-level failures leave all result buffers and flags untouched.
+ */
+XTBLOOM_API xtbloom_status_t xtbloom_compute_gfn2_scc_io(
+    xtbloom_context_t* context, const xtbloom_batch_t* batch,
+    const xtbloom_compute_options_t* options, xtbloom_batch_result_t* result,
+    const xtbloom_gfn2_scc_io_t* scc_io);
+
 /*
  * Submit one CUDA computation on the context stream without waiting for
  * inference or result publication.

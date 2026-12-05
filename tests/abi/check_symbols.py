@@ -11,6 +11,7 @@ EXPECTED_SYMBOLS = {
     "xtbloom_batch_result_init",
     "xtbloom_compute",
     "xtbloom_compute_enqueue",
+    "xtbloom_compute_gfn2_scc_io",
     "xtbloom_compute_options_init",
     # Source builds deliberately export the opt-in external-energy extension
     # even though its separate research header is excluded from installations.
@@ -25,6 +26,7 @@ EXPECTED_SYMBOLS = {
     "xtbloom_context_set_external_energy_callback",
     "xtbloom_context_set_external_energy_device_model",
     "xtbloom_get_last_error",
+    "xtbloom_gfn2_scc_io_init",
     "xtbloom_plan_compute",
     "xtbloom_plan_compute_enqueue",
     "xtbloom_plan_create",
