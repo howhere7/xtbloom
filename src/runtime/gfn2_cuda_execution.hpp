@@ -406,12 +406,14 @@ class Gfn2CudaExecutionCache : public RequestCompletion {
   friend xtbloom_status_t execute_restricted_gfn2_cuda_impl(
       Gfn2CudaExecutionCache& cache, const xtbloom_batch_t& batch,
       const xtbloom_compute_options_t& options, xtbloom_batch_result_t& result,
-      bool require_prepared_topology, std::string& error);
+      bool require_prepared_topology, std::string& error,
+      const xtbloom_gfn2_scc_io_t* scc_io);
   friend xtbloom_status_t execute_restricted_gfn2_cuda(Gfn2CudaExecutionCache& cache,
                                                        const xtbloom_batch_t& batch,
                                                        const xtbloom_compute_options_t& options,
                                                        xtbloom_batch_result_t& result,
-                                                       std::string& error);
+                                                       std::string& error,
+                                                       const xtbloom_gfn2_scc_io_t* scc_io);
   friend xtbloom_status_t enqueue_restricted_gfn2_cuda_plan(
       const std::shared_ptr<Gfn2CudaExecutionCache>& cache, const xtbloom_batch_t& batch,
       const xtbloom_compute_options_t& options, const xtbloom_batch_result_t& result,
@@ -444,7 +446,8 @@ class Gfn2CudaExecutionCache : public RequestCompletion {
  */
 [[nodiscard]] xtbloom_status_t execute_restricted_gfn2_cuda(
     Gfn2CudaExecutionCache& cache, const xtbloom_batch_t& batch,
-    const xtbloom_compute_options_t& options, xtbloom_batch_result_t& result, std::string& error);
+    const xtbloom_compute_options_t& options, xtbloom_batch_result_t& result, std::string& error,
+    const xtbloom_gfn2_scc_io_t* scc_io = nullptr);
 
 /* Plan-owned variant of the public transaction. It uses the same pointer and
  * canonical topology staging as xtbloom_compute, but rejects a topology

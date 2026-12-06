@@ -369,6 +369,7 @@ bool same_mixer_state(const Gfn2SccMixerDeviceState& first,
          first.previous_residuals == second.previous_residuals &&
          first.df_history == second.df_history && first.u_history == second.u_history &&
          first.omega == second.omega && first.residual_rms == second.residual_rms &&
+         first.first_residual_rms == second.first_residual_rms &&
          first.residual_maximum == second.residual_maximum &&
          first.iterations == second.iterations && first.restart_counts == second.restart_counts &&
          first.system_statuses == second.system_statuses &&

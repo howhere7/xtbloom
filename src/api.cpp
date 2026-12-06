@@ -856,10 +856,9 @@ static xtbloom_status_t compute(xtbloom_context_t* context, const xtbloom_batch_
   if (context == nullptr || context->implementation == nullptr) {
     return fail(XTBLOOM_STATUS_INVALID_ARGUMENT, "context is NULL");
   }
-  if (scc_io != nullptr &&
-      (context->implementation->backend != XTBLOOM_BACKEND_CPU ||
-       context->implementation->cpu_precision != xtbloom::detail::CpuPrecisionPolicy::kFloat64)) {
-    return fail(XTBLOOM_STATUS_NOT_SUPPORTED, "GFN2 SCC I/O requires a CPU FP64 context");
+  if (scc_io != nullptr && context->implementation->backend == XTBLOOM_BACKEND_CPU &&
+      context->implementation->cpu_precision != xtbloom::detail::CpuPrecisionPolicy::kFloat64) {
+    return fail(XTBLOOM_STATUS_NOT_SUPPORTED, "GFN2 SCC I/O requires FP64 precision");
   }
 #if defined(XTBLOOM_PUBLIC_SCC_SNAPSHOT_TESTING)
   context->public_scc_snapshot_ready = false;
@@ -1034,7 +1033,8 @@ static xtbloom_status_t compute(xtbloom_context_t* context, const xtbloom_batch_
     }
     std::string error;
     const xtbloom_status_t status =
-        xtbloom::detail::execute_restricted_gfn2_cuda(*cache, *batch, *options, *result, error);
+        xtbloom::detail::execute_restricted_gfn2_cuda(*cache, *batch, *options, *result, error,
+                                                      scc_io);
     if (status != XTBLOOM_STATUS_SUCCESS) {
       return fail(status, std::move(error));
     }

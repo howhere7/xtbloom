@@ -3481,6 +3481,36 @@ if(XTBLOOM_BUILD_TESTS)
     )
     add_test(NAME xtbloom.cuda.scc COMMAND xtbloom_cuda_scc_test)
 
+    add_executable(xtbloom_cuda_gfn2_scc_state_io_test
+      tests/cuda_gfn2_scc_state_io_test.cu
+    )
+    target_link_libraries(xtbloom_cuda_gfn2_scc_state_io_test PRIVATE
+      xtbloom::xtbloom
+      xtbloom_gfn2_cpu
+      CUDA::cudart
+    )
+    target_include_directories(xtbloom_cuda_gfn2_scc_state_io_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_definitions(xtbloom_cuda_gfn2_scc_state_io_test
+      PRIVATE XTBLOOM_HAS_CUDA=1
+    )
+    set_target_properties(xtbloom_cuda_gfn2_scc_state_io_test PROPERTIES
+      CUDA_STANDARD 17
+      CUDA_STANDARD_REQUIRED YES
+      CUDA_SEPARABLE_COMPILATION ON
+    )
+    add_test(NAME xtbloom.cuda.gfn2_scc_state_io
+      COMMAND xtbloom_cuda_gfn2_scc_state_io_test
+    )
+    set_tests_properties(xtbloom.cuda.gfn2_scc_state_io PROPERTIES SKIP_RETURN_CODE 77)
+    if(XTBLOOM_CPU_LINALG_RUNTIME)
+      xtbloom_configure_linalg_runtime_test(
+        xtbloom_cuda_gfn2_scc_state_io_test xtbloom.cuda.gfn2_scc_state_io
+      )
+    endif()
+
     add_executable(xtbloom_cuda_plan_schema_test tests/cuda_plan_schema_test.cu)
     target_link_libraries(xtbloom_cuda_plan_schema_test PRIVATE
       xtbloom_cuda_backend

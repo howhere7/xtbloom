@@ -399,9 +399,10 @@ cache/Graph, and strict-WARM identity.
 Call `xtbloom_gfn2_scc_io_init` with a caller-owned descriptor, bind the
 desired buffers, and pass it to `xtbloom_compute_gfn2_scc_io`. The entry
 point accepts one nonperiodic neutral restricted H/C/N/O molecule, GFN2-xTB,
-zero electronic temperature, a CPU FP64 context and `FRESH` compute options.
-External interactions and the research external-energy callback are outside
-this entry point's scope.
+zero electronic temperature, a CPU or CUDA FP64 context and `FRESH` compute
+options. The CUDA route accepts only HOST state buffers and does not support
+forces through this entry point. External interactions, the research
+external-energy callback and a CUDA external device model are outside its scope.
 
 Version 1 stores `nsh + 9 * nat` binary64 values. The first `nsh` entries
 are shell charges in elementary-charge units, in atom order and native shell
@@ -426,7 +427,10 @@ the state to the intended atoms when several atoms share the same element.
   uses the mixer's native component scales.
 
 Each buffer is an exact-size host view. The call borrows it synchronously.
-Call-level rejection leaves all outputs untouched. If a numerical step
+CUDA uploads an imported state after restoring the `FRESH` checkpoint and
+before the first native Hamiltonian. A successful CUDA call does not imply a
+direct device-to-device state handoff from a GPU predictor. Call-level rejection
+before caller-output commit leaves all outputs untouched. If a numerical step
 completes but SCC fails to converge, the normal per-system diagnostics report
 failure, the converged-state buffer receives NaNs, and the first residual
 remains available if the first step completed. Each successful call supports

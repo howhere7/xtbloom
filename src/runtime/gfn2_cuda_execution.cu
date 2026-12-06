@@ -88,6 +88,7 @@
 #include "runtime/gfn2_cuda_topology_staging.hpp"
 #include "runtime/nvidia_host_api.h"
 #include "runtime/request.hpp"
+#include "runtime/validation.hpp"
 
 namespace xtbloom::detail {
 namespace {
@@ -98,6 +99,151 @@ using namespace xtbloom::detail::gfn2;
 constexpr std::int32_t kDefaultMixerHistory = 8;
 constexpr double kDefaultMixerDamping = 0.4;
 constexpr std::uint64_t kInitialGeometryGeneration = 1u;
+
+/* The restricted v1 layout is exactly the native mixer order for one system.
+ * Fresh restoration must precede this kernel, and the first Hamiltonian must
+ * follow it. Published multipoles alias raw_population in the SCC binding. */
+__global__ void inject_gfn2_scc_initial_state_kernel(
+    const double* initial, const std::int64_t* atom_shell_offsets,
+    std::int64_t shells, std::int64_t atoms,
+    Gfn2SccIterationDeviceState state, const std::uint32_t* request_error) {
+  if (*request_error != 0u) return;
+  const std::int64_t index =
+      static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::int64_t dipoles = 3 * atoms;
+  if (index >= shells + 9 * atoms) return;
+  if (index < atoms) {
+    double charge = 0.0;
+    for (std::int64_t shell = atom_shell_offsets[index];
+         shell < atom_shell_offsets[index + 1]; ++shell) {
+      charge += initial[shell];
+    }
+    state.raw_population.qat[index] = charge;
+  }
+  const double value = initial[index];
+  state.mixer.current_inputs[index] = value;
+  if (index < shells) {
+    state.raw_population.qsh[index] = value;
+    state.scc.current_inputs.shell_charges[index] = value;
+  } else if (index < shells + dipoles) {
+    const std::int64_t local = index - shells;
+    state.raw_population.dipole[local] = value;
+    state.scc.current_inputs.atomic_dipoles[local] = value;
+  } else {
+    const std::int64_t local = index - shells - dipoles;
+    state.raw_population.quadrupole[local] = value;
+    state.scc.current_inputs.atomic_quadrupoles[local] = value;
+  }
+}
+
+/* Called only after the ordinary CUDA pointer validator has proven the
+ * HOST-tagged topology buffers CPU-accessible. This bounded synchronous
+ * extension intentionally accepts HOST state buffers only. */
+xtbloom_status_t validate_cuda_gfn2_scc_io_request(
+    int device_id, const xtbloom_batch_t& batch, const xtbloom_compute_options_t& options,
+    const xtbloom_batch_result_t& result, const xtbloom_gfn2_scc_io_t& io,
+    std::size_t& state_bytes, std::string& error) {
+  if ((options.flags & XTBLOOM_COMPUTE_FORCES) != 0u) {
+    error = "CUDA GFN2 SCC state I/O force parity is not validated";
+    return XTBLOOM_STATUS_NOT_SUPPORTED;
+  }
+  if (batch.atomic_numbers.memory_space != XTBLOOM_MEMORY_HOST ||
+      batch.atom_offsets.memory_space != XTBLOOM_MEMORY_HOST ||
+      batch.molecular_charges.memory_space != XTBLOOM_MEMORY_HOST ||
+      batch.unpaired_electrons.memory_space != XTBLOOM_MEMORY_HOST ||
+      (batch.struct_size >= XTBLOOM_BATCH_V2_SIZE &&
+       batch.spin_channels.memory_space != XTBLOOM_MEMORY_HOST)) {
+    error = "CUDA GFN2 SCC state I/O requires HOST topology buffers";
+    return XTBLOOM_STATUS_NOT_SUPPORTED;
+  }
+  const DescriptorValidationResult validation = validate_compute_descriptors_for_dispatch(
+      XTBLOOM_BACKEND_CUDA, &batch, &options, &result, &io);
+  if (!validation.ok()) {
+    error = validation.error;
+    return validation.status;
+  }
+  const auto* numbers = static_cast<const unsigned char*>(batch.atomic_numbers.data);
+  std::size_t shells = 0u;
+  for (std::int64_t atom = 0; atom < batch.total_atoms; ++atom) {
+    std::int32_t number = 0;
+    std::memcpy(&number, numbers + static_cast<std::size_t>(atom) * sizeof(number),
+                sizeof(number));
+    shells += number == 1 ? 1u : 2u;
+  }
+  const std::size_t atoms = static_cast<std::size_t>(batch.total_atoms);
+  if (atoms > (std::numeric_limits<std::size_t>::max() - shells) / 9u ||
+      shells + 9u * atoms > std::numeric_limits<std::size_t>::max() / sizeof(double)) {
+    error = "CUDA GFN2 SCC state size overflows size_t";
+    return XTBLOOM_STATUS_INVALID_ARGUMENT;
+  }
+  state_bytes = (shells + 9u * atoms) * sizeof(double);
+  const auto validate_input = [&](const char* name, const xtbloom_const_buffer_t& buffer,
+                                  std::size_t bytes, std::size_t alignment) {
+    CudaValidatedConstBuffer validated{};
+    return validate_cuda_const_buffer(device_id, name, buffer, bytes, alignment,
+                                      CudaManagedMemoryPolicy::kReject, validated, error);
+  };
+  const auto validate_output = [&](const char* name, const xtbloom_buffer_t& buffer,
+                                   std::size_t bytes) {
+    CudaValidatedBuffer validated{};
+    return validate_cuda_buffer(device_id, name, buffer, bytes, alignof(double),
+                                CudaManagedMemoryPolicy::kReject, validated, error);
+  };
+  const bool importing = io.initial_state.data != nullptr;
+  xtbloom_status_t status = validate_input(
+      "ordered_atomic_numbers", io.ordered_atomic_numbers,
+      importing ? atoms * sizeof(std::int32_t) : 0u, alignof(std::int32_t));
+  if (status != XTBLOOM_STATUS_SUCCESS) return status;
+  status = validate_input("initial_state", io.initial_state,
+                          importing ? state_bytes : 0u, alignof(double));
+  if (status != XTBLOOM_STATUS_SUCCESS) return status;
+  status = validate_output("converged_state", io.converged_state,
+                           io.converged_state.data != nullptr ? state_bytes : 0u);
+  if (status != XTBLOOM_STATUS_SUCCESS) return status;
+  status = validate_output("first_residual_rms", io.first_residual_rms,
+                           io.first_residual_rms.data != nullptr ? sizeof(double) : 0u);
+  if (status != XTBLOOM_STATUS_SUCCESS) return status;
+
+  double charge = 0.0;
+  std::int32_t unpaired = -1;
+  std::memcpy(&charge, batch.molecular_charges.data, sizeof(charge));
+  std::memcpy(&unpaired, batch.unpaired_electrons.data, sizeof(unpaired));
+  std::int32_t channels = 1;
+  if (batch.struct_size >= XTBLOOM_BATCH_V2_SIZE && batch.spin_channels.data != nullptr) {
+    std::memcpy(&channels, batch.spin_channels.data, sizeof(channels));
+  }
+  if (charge != 0.0 || unpaired != 0 || channels != 1 ||
+      batch.total_point_charges != 0 || batch.atomic_potential_shifts.data != nullptr ||
+      batch.charge_response_matrix.data != nullptr ||
+      (batch.struct_size >= XTBLOOM_BATCH_V3_SIZE && batch.total_interactions != 0) ||
+      (batch.struct_size >= XTBLOOM_BATCH_V4_SIZE &&
+       (batch.cell_matrices.data != nullptr || batch.periodic_axes.data != nullptr))) {
+    error = "CUDA GFN2 SCC state I/O requires one neutral restricted nonperiodic molecule without external interactions";
+    return XTBLOOM_STATUS_NOT_SUPPORTED;
+  }
+  if (!importing) return XTBLOOM_STATUS_SUCCESS;
+  if (std::memcmp(io.ordered_atomic_numbers.data, batch.atomic_numbers.data,
+                  atoms * sizeof(std::int32_t)) != 0) {
+    error = "CUDA GFN2 SCC initial state atom order does not match the batch";
+    return XTBLOOM_STATUS_INVALID_ARGUMENT;
+  }
+  long double initial_charge = 0.0L;
+  const auto* values = static_cast<const unsigned char*>(io.initial_state.data);
+  for (std::size_t element = 0u; element < shells + 9u * atoms; ++element) {
+    double value = 0.0;
+    std::memcpy(&value, values + element * sizeof(value), sizeof(value));
+    if (!std::isfinite(value)) {
+      error = "CUDA GFN2 SCC initial state must contain only finite values";
+      return XTBLOOM_STATUS_INVALID_ARGUMENT;
+    }
+    if (element < shells) initial_charge += static_cast<long double>(value);
+  }
+  if (!std::isfinite(initial_charge) || std::abs(initial_charge) > 1.0e-8L) {
+    error = "CUDA GFN2 SCC initial state shell charges must sum to zero within 1e-8 e";
+    return XTBLOOM_STATUS_INVALID_ARGUMENT;
+  }
+  return XTBLOOM_STATUS_SUCCESS;
+}
 constexpr std::uint64_t kInitialStateGeneration = 1u;
 constexpr std::size_t kArenaAlignment = 256u;
 #ifdef XTBLOOM_CUDA_TEST_HOOKS
@@ -4140,6 +4286,10 @@ struct Gfn2CudaExecutionCache::Impl {
     DeviceArena topology_arena;
     DeviceArena input_arena;
     DeviceArena iteration_arena;
+    /* One first-iteration residual per system. Only SCC-state I/O reads it. */
+    DeviceArena scc_io_first_residual_arena;
+    DeviceArena scc_io_initial_arena;
+    PinnedArena scc_io_host_output_arena;
     DeviceArena eigensolver_setup_arena;
     PinnedArena provider_host_workspace;
     PinnedArena numerical_host_staging_arena;
@@ -8852,6 +9002,16 @@ struct Gfn2CudaExecutionCache::Impl {
                                   initialization_diagnostic.index);
       return initialization_diagnostic.status;
     }
+    cuda_status = candidate->scc_io_first_residual_arena.allocate(
+        static_cast<std::size_t>(candidate->host.basis.batch_size) * sizeof(double));
+    if (cuda_status != cudaSuccess) {
+      error = cuda_error_message("CUDA SCC first-residual arena allocation", cuda_status);
+      return XTBLOOM_STATUS_ALLOCATION_FAILED;
+    }
+    candidate->state_seed.mixer.first_residual_rms =
+        static_cast<double*>(candidate->scc_io_first_residual_arena.get());
+    candidate->workspace_seed.staged_mixer.first_residual_rms =
+        candidate->state_seed.mixer.first_residual_rms;
     const auto report_diagnostic = build_gfn2_scc_iteration_report_binding_cuda(
         candidate->report_storage, candidate->plan_seed, candidate->input_seed,
         candidate->state_seed, candidate->workspace_seed, candidate->scc_binding);
@@ -10938,7 +11098,8 @@ struct Gfn2CudaExecutionCache::Impl {
   }
 
   xtbloom_status_t execute_inference_locked(Prepared& current, Gfn2CudaSccStartMode mode,
-                                            std::string& error) {
+                                            std::string& error,
+                                            const double* initial_state_device = nullptr) {
     if (!current.inference.ready || !current.numerical.ready) {
       error = "CUDA GFN2 inference requires a prepared numerical/runtime binding";
       return XTBLOOM_STATUS_INVALID_ARGUMENT;
@@ -10995,6 +11156,24 @@ struct Gfn2CudaExecutionCache::Impl {
         return diagnostic.status;
       }
       current.submitted = true;
+      if (initial_state_device != nullptr) {
+        const auto& state = current.state_seed;
+        const std::int64_t shells = current.host.basis.total_shells;
+        const std::int64_t atoms = current.host.basis.total_atoms;
+        const std::int64_t elements = shells + 9 * atoms;
+        constexpr int kThreads = 256;
+        const auto blocks = static_cast<unsigned int>(
+            (static_cast<std::uint64_t>(elements) + kThreads - 1u) / kThreads);
+        inject_gfn2_scc_initial_state_kernel<<<blocks, kThreads, 0, stream>>>(
+            initial_state_device, current.device_topology.atom_shell_offsets,
+            shells, atoms, state,
+            current.public_result.request_topology_error);
+        cuda_status = cudaPeekAtLastError();
+        if (cuda_status != cudaSuccess) {
+          error = cuda_error_message("CUDA GFN2 SCC initial-state injection", cuda_status);
+          return XTBLOOM_STATUS_INTERNAL_ERROR;
+        }
+      }
     } else {
       const WarmSccResetDeviceBinding warm{
           current.host.basis.batch_size,
@@ -11902,7 +12081,8 @@ xtbloom_status_t execute_restricted_gfn2_cuda_impl(Gfn2CudaExecutionCache& cache
                                                    const xtbloom_compute_options_t& options,
                                                    xtbloom_batch_result_t& result,
                                                    bool require_prepared_topology,
-                                                   std::string& error) {
+                                                   std::string& error,
+                                                   const xtbloom_gfn2_scc_io_t* scc_io) {
   if (cache.impl_ == nullptr) {
     error = "CUDA GFN2 execution cache has no implementation";
     return XTBLOOM_STATUS_INTERNAL_ERROR;
@@ -11940,6 +12120,16 @@ xtbloom_status_t execute_restricted_gfn2_cuda_impl(Gfn2CudaExecutionCache& cache
     if (status != XTBLOOM_STATUS_SUCCESS) return status;
     status = implementation.validate_public_request_pointers(batch, options, &result, error);
     if (status != XTBLOOM_STATUS_SUCCESS) return status;
+    std::size_t scc_io_state_bytes = 0u;
+    if (scc_io != nullptr) {
+      status = validate_cuda_gfn2_scc_io_request(
+          implementation.device_id, batch, options, result, *scc_io, scc_io_state_bytes, error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      if (implementation.external_energy_model != nullptr) {
+        error = "CUDA GFN2 SCC state I/O excludes external device energy models";
+        return XTBLOOM_STATUS_NOT_SUPPORTED;
+      }
+    }
     status = implementation.validate_native_lattice_request_sync(
         batch, error, native_lattice_active(batch) && options.model == XTBLOOM_MODEL_GFN2_XTB);
     if (status != XTBLOOM_STATUS_SUCCESS) return status;
@@ -12065,8 +12255,75 @@ xtbloom_status_t execute_restricted_gfn2_cuda_impl(Gfn2CudaExecutionCache& cache
     status = implementation.refresh_numerical_locked(
         *working, numerical, start_mode == Gfn2CudaSccStartMode::kWarm, true, error);
     if (status != XTBLOOM_STATUS_SUCCESS) return fail_working_transaction(status);
-    status = implementation.execute_inference_locked(*working, start_mode, error);
+    const double* initial_state_device = nullptr;
+    if (scc_io != nullptr) {
+      if (scc_io->initial_state.data != nullptr) {
+        if (working->scc_io_initial_arena.bytes() < scc_io_state_bytes) {
+          const cudaError_t allocation =
+              working->scc_io_initial_arena.allocate(scc_io_state_bytes);
+          if (allocation != cudaSuccess) {
+            error = cuda_error_message("CUDA GFN2 SCC initial-state staging", allocation);
+            return fail_working_transaction(XTBLOOM_STATUS_ALLOCATION_FAILED);
+          }
+        }
+        const cudaError_t upload = cudaMemcpyAsync(
+            working->scc_io_initial_arena.get(), scc_io->initial_state.data,
+            scc_io_state_bytes, cudaMemcpyHostToDevice, implementation.stream);
+        if (upload != cudaSuccess) {
+          error = cuda_error_message("CUDA GFN2 SCC initial-state upload", upload);
+          return fail_working_transaction(XTBLOOM_STATUS_INTERNAL_ERROR);
+        }
+        working->submitted = true;
+        initial_state_device = static_cast<const double*>(working->scc_io_initial_arena.get());
+      }
+      const cudaError_t reset_residual = cudaMemsetAsync(
+          working->state_seed.mixer.first_residual_rms, 0xff, sizeof(double),
+          implementation.stream);
+      if (reset_residual != cudaSuccess) {
+        error = cuda_error_message("CUDA GFN2 first-residual reset", reset_residual);
+        return fail_working_transaction(XTBLOOM_STATUS_INTERNAL_ERROR);
+      }
+      working->submitted = true;
+    }
+    status = implementation.execute_inference_locked(*working, start_mode, error,
+                                                     initial_state_device);
     if (status != XTBLOOM_STATUS_SUCCESS) return fail_working_transaction(status);
+    if (scc_io != nullptr) {
+      const std::size_t host_bytes = scc_io_state_bytes + sizeof(double);
+      if (working->scc_io_host_output_arena.bytes() < host_bytes) {
+        const cudaError_t allocation =
+            working->scc_io_host_output_arena.allocate(host_bytes);
+        if (allocation != cudaSuccess) {
+          error = cuda_error_message("CUDA GFN2 SCC state output staging", allocation);
+          return fail_working_transaction(XTBLOOM_STATUS_ALLOCATION_FAILED);
+        }
+      }
+      auto* destination = static_cast<unsigned char*>(working->scc_io_host_output_arena.get());
+      const std::size_t shells = static_cast<std::size_t>(working->host.basis.total_shells);
+      const std::size_t atoms = static_cast<std::size_t>(working->host.basis.total_atoms);
+      const auto copy_block = [&](const double* source, std::size_t count) {
+        const cudaError_t copied = cudaMemcpyAsync(
+            destination, source, count * sizeof(double), cudaMemcpyDeviceToHost,
+            implementation.stream);
+        destination += count * sizeof(double);
+        return copied;
+      };
+      cudaError_t copied = copy_block(working->state_seed.raw_population.qsh, shells);
+      if (copied == cudaSuccess) {
+        copied = copy_block(working->state_seed.raw_population.dipole, 3u * atoms);
+      }
+      if (copied == cudaSuccess) {
+        copied = copy_block(working->state_seed.raw_population.quadrupole, 6u * atoms);
+      }
+      if (copied == cudaSuccess) {
+        copied = copy_block(working->state_seed.mixer.first_residual_rms, 1u);
+      }
+      if (copied != cudaSuccess) {
+        error = cuda_error_message("CUDA GFN2 SCC state output download", copied);
+        return fail_working_transaction(XTBLOOM_STATUS_INTERNAL_ERROR);
+      }
+      working->submitted = true;
+    }
     /* Public synchronous readiness is finalized only after the completion
      * event and aggregate bridge diagnostics are known to have succeeded. */
     PublicResultTransaction public_result_transaction;
@@ -12146,6 +12403,26 @@ xtbloom_status_t execute_restricted_gfn2_cuda_impl(Gfn2CudaExecutionCache& cache
     status = implementation.publish_public_results_locked(
         *working, options, result, public_result_transaction, ownership_published, true,
         completed_result_flags, error);
+    if (status == XTBLOOM_STATUS_SUCCESS && scc_io != nullptr) {
+      const auto* staged =
+          static_cast<const unsigned char*>(working->scc_io_host_output_arena.get());
+      if (scc_io->first_residual_rms.data != nullptr) {
+        std::memcpy(scc_io->first_residual_rms.data, staged + scc_io_state_bytes,
+                    sizeof(double));
+      }
+      if (scc_io->converged_state.data != nullptr) {
+        if (working->public_result.converged[0] == 1u) {
+          std::memcpy(scc_io->converged_state.data, staged, scc_io_state_bytes);
+        } else {
+          const double nan = std::numeric_limits<double>::quiet_NaN();
+          auto* output = static_cast<unsigned char*>(scc_io->converged_state.data);
+          for (std::size_t offset = 0; offset < scc_io_state_bytes;
+               offset += sizeof(double)) {
+            std::memcpy(output + offset, &nan, sizeof(nan));
+          }
+        }
+      }
+    }
 #ifdef XTBLOOM_CUDA_SCC_DIAGNOSTICS
     /* Capture is deliberately outside SCC and after synchronous publication.
      * An opt-in instrumented library is never a primary timing reference. */
@@ -12177,8 +12454,9 @@ xtbloom_status_t execute_restricted_gfn2_cuda_impl(Gfn2CudaExecutionCache& cache
 xtbloom_status_t execute_restricted_gfn2_cuda(Gfn2CudaExecutionCache& cache,
                                               const xtbloom_batch_t& batch,
                                               const xtbloom_compute_options_t& options,
-                                              xtbloom_batch_result_t& result, std::string& error) {
-  return execute_restricted_gfn2_cuda_impl(cache, batch, options, result, false, error);
+                                              xtbloom_batch_result_t& result, std::string& error,
+                                              const xtbloom_gfn2_scc_io_t* scc_io) {
+  return execute_restricted_gfn2_cuda_impl(cache, batch, options, result, false, error, scc_io);
 }
 
 xtbloom_status_t execute_restricted_gfn2_cuda_plan(Gfn2CudaExecutionCache& cache,
@@ -12186,7 +12464,7 @@ xtbloom_status_t execute_restricted_gfn2_cuda_plan(Gfn2CudaExecutionCache& cache
                                                    const xtbloom_compute_options_t& options,
                                                    xtbloom_batch_result_t& result,
                                                    std::string& error) {
-  return execute_restricted_gfn2_cuda_impl(cache, batch, options, result, true, error);
+  return execute_restricted_gfn2_cuda_impl(cache, batch, options, result, true, error, nullptr);
 }
 
 xtbloom_status_t enqueue_restricted_gfn2_cuda_impl(
