@@ -142,7 +142,7 @@ __global__ void inject_gfn2_scc_initial_state_kernel(
 xtbloom_status_t validate_cuda_gfn2_scc_io_request(
     int device_id, const xtbloom_batch_t& batch, const xtbloom_compute_options_t& options,
     const xtbloom_batch_result_t& result, const xtbloom_gfn2_scc_io_t& io,
-    std::size_t& state_bytes, std::string& error) {
+    std::size_t& state_bytes, Gfn2SccIoHostValidator host_validator, std::string& error) {
   if ((options.flags & XTBLOOM_COMPUTE_FORCES) != 0u) {
     error = "CUDA GFN2 SCC state I/O force parity is not validated";
     return XTBLOOM_STATUS_NOT_SUPPORTED;
@@ -156,12 +156,12 @@ xtbloom_status_t validate_cuda_gfn2_scc_io_request(
     error = "CUDA GFN2 SCC state I/O requires HOST topology buffers";
     return XTBLOOM_STATUS_NOT_SUPPORTED;
   }
-  const DescriptorValidationResult validation = validate_compute_descriptors_for_dispatch(
-      XTBLOOM_BACKEND_CUDA, &batch, &options, &result, &io);
-  if (!validation.ok()) {
-    error = validation.error;
-    return validation.status;
+  if (host_validator == nullptr) {
+    error = "CUDA GFN2 SCC state I/O requires the public host validator";
+    return XTBLOOM_STATUS_INTERNAL_ERROR;
   }
+  const xtbloom_status_t host_status = host_validator(batch, options, result, io, error);
+  if (host_status != XTBLOOM_STATUS_SUCCESS) return host_status;
   const auto* numbers = static_cast<const unsigned char*>(batch.atomic_numbers.data);
   std::size_t shells = 0u;
   for (std::int64_t atom = 0; atom < batch.total_atoms; ++atom) {
@@ -12082,7 +12082,8 @@ xtbloom_status_t execute_restricted_gfn2_cuda_impl(Gfn2CudaExecutionCache& cache
                                                    xtbloom_batch_result_t& result,
                                                    bool require_prepared_topology,
                                                    std::string& error,
-                                                   const xtbloom_gfn2_scc_io_t* scc_io) {
+                                                   const xtbloom_gfn2_scc_io_t* scc_io,
+                                                   Gfn2SccIoHostValidator host_validator) {
   if (cache.impl_ == nullptr) {
     error = "CUDA GFN2 execution cache has no implementation";
     return XTBLOOM_STATUS_INTERNAL_ERROR;
@@ -12123,7 +12124,8 @@ xtbloom_status_t execute_restricted_gfn2_cuda_impl(Gfn2CudaExecutionCache& cache
     std::size_t scc_io_state_bytes = 0u;
     if (scc_io != nullptr) {
       status = validate_cuda_gfn2_scc_io_request(
-          implementation.device_id, batch, options, result, *scc_io, scc_io_state_bytes, error);
+          implementation.device_id, batch, options, result, *scc_io, scc_io_state_bytes,
+          host_validator, error);
       if (status != XTBLOOM_STATUS_SUCCESS) return status;
       if (implementation.external_energy_model != nullptr) {
         error = "CUDA GFN2 SCC state I/O excludes external device energy models";
@@ -12455,8 +12457,10 @@ xtbloom_status_t execute_restricted_gfn2_cuda(Gfn2CudaExecutionCache& cache,
                                               const xtbloom_batch_t& batch,
                                               const xtbloom_compute_options_t& options,
                                               xtbloom_batch_result_t& result, std::string& error,
-                                              const xtbloom_gfn2_scc_io_t* scc_io) {
-  return execute_restricted_gfn2_cuda_impl(cache, batch, options, result, false, error, scc_io);
+                                              const xtbloom_gfn2_scc_io_t* scc_io,
+                                              Gfn2SccIoHostValidator host_validator) {
+  return execute_restricted_gfn2_cuda_impl(cache, batch, options, result, false, error, scc_io,
+                                           host_validator);
 }
 
 xtbloom_status_t execute_restricted_gfn2_cuda_plan(Gfn2CudaExecutionCache& cache,
@@ -12464,7 +12468,8 @@ xtbloom_status_t execute_restricted_gfn2_cuda_plan(Gfn2CudaExecutionCache& cache
                                                    const xtbloom_compute_options_t& options,
                                                    xtbloom_batch_result_t& result,
                                                    std::string& error) {
-  return execute_restricted_gfn2_cuda_impl(cache, batch, options, result, true, error, nullptr);
+  return execute_restricted_gfn2_cuda_impl(cache, batch, options, result, true, error, nullptr,
+                                           nullptr);
 }
 
 xtbloom_status_t enqueue_restricted_gfn2_cuda_impl(
