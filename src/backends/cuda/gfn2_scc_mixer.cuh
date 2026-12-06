@@ -70,6 +70,9 @@ struct Gfn2SccMixerDeviceState {
   double* omega = nullptr;
 
   double* residual_rms = nullptr;
+  /* Optional synchronous public SCC-state observer. The first mixer update
+   * writes this once before later iterations overwrite residual_rms. */
+  double* first_residual_rms = nullptr;
   double* residual_maximum = nullptr;
   std::uint64_t* iterations = nullptr;
   std::uint64_t* restart_counts = nullptr;

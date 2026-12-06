@@ -971,13 +971,14 @@ XTBLOOM_DETAIL_ABI_ASSERT(sizeof(xtbloom_gfn2_scc_io_t) ==
 XTBLOOM_API xtbloom_status_t xtbloom_gfn2_scc_io_init(xtbloom_gfn2_scc_io_t* scc_io,
                                                      size_t struct_size);
 
-/* Synchronous CPU FP64 GFN2 only, with one nonperiodic neutral singlet made
+/* Synchronous CPU or CUDA FP64 GFN2, with one nonperiodic neutral singlet made
  * of H/C/N/O, zero electronic temperature, FRESH options and no external
- * interactions or energy callback. The caller owns all buffers throughout
- * the call. Normal compute outputs and SCC status retain xtbloom_compute
- * semantics. A failed system exports NaNs for the converged state. The first
- * residual is retained if the first SCC step completed and is NaN otherwise.
- * Call-level failures leave all result buffers and flags untouched.
+ * interactions or energy callback/device model. The v1 state buffers remain
+ * HOST-only on both backends. The caller owns all buffers throughout the call.
+ * Normal compute outputs and SCC status retain xtbloom_compute semantics. A
+ * failed system exports NaNs for the converged state. The first residual is
+ * retained if the first SCC step completed and is NaN otherwise. Call-level
+ * failures before output commit leave all result buffers and flags untouched.
  */
 XTBLOOM_API xtbloom_status_t xtbloom_compute_gfn2_scc_io(
     xtbloom_context_t* context, const xtbloom_batch_t* batch,

@@ -834,6 +834,9 @@ __global__ void mix_broyden_kernel(
   }
   __syncthreads();
   if (threadIdx.x == 0) {
+    if (old_iteration == 0u && state.first_residual_rms != nullptr) {
+      state.first_residual_rms[system] = system_residual_rms;
+    }
     state.residual_rms[system] = system_residual_rms;
     state.residual_maximum[system] = system_residual_maximum;
     state.iterations[system] = old_iteration + 1u;
